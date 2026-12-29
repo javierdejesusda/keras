@@ -15,6 +15,96 @@ from keras.src.quantizers.fake_quant import FakeQuantWithMinMaxVars
 
 class FakeQuantTest(testing.TestCase):
     @parameterized.named_parameters(
+        ("rows", (2, 2), 0, False),
+        ("singleton", (2, 1), 0, False),
+        ("middle", (3, 2, 4), 1, True),
+        ("negative", (2, 3, 2, 4), -2, False),
+        ("last", (3, 2), -1, True),
+        ("vector", (2,), 0, False),
+        ("rectangle", (2, 4), 0, False),
+    )
+    def test_fake_quant_axis(self, shape, axis, narrow_range):
+        x = np.linspace(-6, 11, np.prod(shape), dtype="float32").reshape(shape)
+        quantize = quantizers.fake_quant_with_min_max_vars
+        kwargs = dict(
+            min_vals=[-1.0, -5.0],
+            max_vals=[2.0, 10.0],
+            num_bits=4,
+            narrow_range=narrow_range,
+        )
+        expected = quantize(np.swapaxes(x, axis, -1), axis=-1, **kwargs)
+        outputs = quantize(x, axis=axis, **kwargs)
+        self.assertEqual(outputs.shape, shape)
+        self.assertAllClose(outputs, ops.swapaxes(expected, -1, axis))
+
+    @parameterized.named_parameters(
+        ("rows", (2, 2), 0, False),
+        ("middle", (3, 2, 4), 1, True),
+        ("negative", (2, 3, 2, 4), -2, False),
+        ("last", (3, 2), -1, True),
+        ("scalar_ranges", (2, 2), None, False),
+    )
+    @pytest.mark.skipif(
+        not backend.SUPPORTS_GRADIENT,
+        reason="Backend does not support gradients.",
+    )
+    def test_fake_quant_axis_gradients(self, shape, axis, narrow_range):
+        x = np.resize(np.array([-2.0, 4.0, -3.0, 6.0], dtype="float32"), shape)
+        weights = np.arange(1, x.size + 1, dtype="float32").reshape(shape)
+        # With 2 bits the steps are 1 and 5, with no nudging of the bounds.
+        steps = np.array(1.0 if axis is None else [1.0, 5.0], dtype="float32")
+        min_vals = -steps
+        max_vals = steps * (1 if narrow_range else 2)
+
+        def loss(x, lo, hi):
+            y = quantizers.fake_quant_with_min_max_vars(
+                x, lo, hi, num_bits=2, narrow_range=narrow_range, axis=axis
+            )
+            return ops.sum(y * ops.convert_to_tensor(weights))
+
+        dx, dmin, dmax = ops.grad(loss, argnums=(0, 1, 2))(
+            x, min_vals, max_vals
+        )
+        # Compute the expected gradients with the channels last.
+        if axis is not None:
+            x = np.moveaxis(x, axis, -1)
+            weights = np.moveaxis(weights, axis, -1)
+            dx = ops.moveaxis(dx, axis, -1)
+        axes = None if axis is None else tuple(range(x.ndim - 1))
+        below = x < min_vals
+        above = x > max_vals
+        self.assertAllEqual(dx, weights * ~(below | above))
+        self.assertAllEqual(dmin, np.sum(weights * below, axis=axes))
+        self.assertAllEqual(dmax, np.sum(weights * above, axis=axes))
+
+    def test_fake_quant_axis_dynamic_batch(self):
+        inputs = layers.Input((2, 2))
+        outputs = quantizers.fake_quant_with_min_max_vars(
+            inputs, [-1.0, -5.0], [2.0, 10.0], axis=-2
+        )
+        model = models.Model(inputs, outputs)
+        restored = models.Model.from_config(model.get_config())
+        for batch_size in (1, 3):
+            x = np.array([[[-2.0, 4.0], [-3.0, 6.0]]] * batch_size, "float32")
+            expected = [[[-1.0, 2.0], [-3.0, 6.0]]] * batch_size
+            self.assertAllClose(model(x), expected)
+            self.assertAllClose(restored(x), expected)
+
+    @parameterized.named_parameters(
+        ("singleton_channel", (1, 2), [-1.0, -5.0]),
+        ("different_lengths", (2, 2), [-1.0]),
+    )
+    @pytest.mark.skipif(
+        config.backend() == "tensorflow", reason="Uses native validation."
+    )
+    def test_fake_quant_axis_mismatched_ranges(self, shape, min_vals):
+        x = np.zeros(shape, dtype="float32")
+        with self.assertRaisesRegex(ValueError, "axis"):
+            quantizers.fake_quant_with_min_max_vars(
+                x, min_vals, [2.0, 10.0], axis=0
+            )
+
+    @parameterized.named_parameters(
         ("per_tensor", None),
         ("per_channel", -1),
     )

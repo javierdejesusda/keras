@@ -98,9 +98,12 @@ def fake_quant_with_min_max_vars(
         axis: Axis along which to perform per-channel quantization. If `None`,
               per-tensor quantization is performed. Defaults to `None`.
 
-
     Returns:
         Tensor: A Keras tensor with fake quantization applied.
+
+    Raises:
+        ValueError: If `axis` is out of bounds or the generic implementation
+            receives range vectors of the wrong length for a non-last axis.
     """
     if any_symbolic_tensors((inputs, min_vals, max_vals)):
         if axis is not None:
@@ -128,9 +131,30 @@ def fake_quant_with_min_max_vars(
     def _fake_quant_with_min_max_vars_per_channel(x, min_val, max_val):
         dtype = standardize_dtype(x.dtype)
 
+        # Align range vectors with the channel axis, keeping the original
+        # shapes for the gradients.
+        min_range, max_range = min_val, max_val
+        if (
+            axis is not None
+            and axis != x.ndim - 1
+            and min_val.ndim == max_val.ndim == 1
+        ):
+            channels = x.shape[axis]
+            if min_val.shape[0] != channels or max_val.shape[0] != channels:
+                raise ValueError(
+                    f"Expected one range per channel along axis {axis} "
+                    f"({channels} channels). Received: "
+                    f"min_vals.shape={min_val.shape}, "
+                    f"max_vals.shape={max_val.shape}"
+                )
+            shape = [1] * x.ndim
+            shape[axis] = -1
+            min_range = ops.reshape(min_val, shape)
+            max_range = ops.reshape(max_val, shape)
+
         # Calculate quantization parameters for all channels at once
         nudged_min, nudged_max, scale, inv_scale = adjust_and_nudge(
-            min_val, max_val, num_bits, narrow_range
+            min_range, max_range, num_bits, narrow_range
         )
 
         quant_zero = ops.floor(
