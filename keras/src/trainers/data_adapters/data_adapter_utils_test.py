@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from keras.src import layers
+from keras.src import losses
+from keras.src import models
 from keras.src import testing
 from keras.src.backend import config
 from keras.src.trainers.data_adapters.data_adapter_utils import (
@@ -16,6 +19,7 @@ from keras.src.trainers.data_adapters.data_adapter_utils import (
 from keras.src.trainers.data_adapters.data_adapter_utils import (
     super_batch_iterator,
 )
+from keras.src.trainers.data_adapters.py_dataset_adapter import PyDataset
 
 
 class TestDistributedBatchSampler(testing.TestCase):
@@ -128,6 +132,48 @@ class TestClassWeightToSampleWeights(testing.TestCase):
                 np.array([1.0, 2.0, 1.0, 3.0]),
             ),
             (
+                "one_hot_sequence",
+                np.eye(4)[[[0, 1, 2], [3, 2, 0]]],
+                {0: 0.25, 2: 3.0},
+                np.array([[0.25, 1.0, 3.0], [1.0, 3.0, 0.25]]),
+            ),
+            (
+                "sparse_sequence",
+                np.array([[[0], [1_000_000], [2]]]),
+                {0: 0.25, 1_000_000: 3.0},
+                np.array([[0.25, 3.0, 1.0]]),
+            ),
+            (
+                "one_hot_image",
+                np.eye(3)[np.array([[[0, 1], [2, 0]]])],
+                {0: 0.25, 2: 3.0},
+                np.array([[[0.25, 1.0], [3.0, 0.25]]]),
+            ),
+            (
+                "sparse_image",
+                np.array([[[[0], [1]], [[2], [0]]]]),
+                {0: 0.25, 2: 3.0},
+                np.array([[[0.25, 1.0], [3.0, 0.25]]]),
+            ),
+            (
+                "empty_class_weight_sequence",
+                [[[0], [1]]],
+                {},
+                np.ones((1, 2)),
+            ),
+            (
+                "empty_batch",
+                np.empty((0, 3, 1)),
+                {0: 0.25},
+                np.empty((0, 3)),
+            ),
+            (
+                "single_scalar_label",
+                [np.array(1)],
+                {1: 2.0},
+                np.array([2.0]),
+            ),
+            (
                 "all_unmapped",
                 np.array([0, 1, 0, 2]),
                 {},
@@ -148,9 +194,73 @@ class TestClassWeightToSampleWeights(testing.TestCase):
         ]
     )
     def test_class_weight_to_sample_weights(self, y, class_weight, expected):
-        self.assertAllClose(
-            class_weight_to_sample_weights(y, class_weight), expected
+        weights = class_weight_to_sample_weights(y, class_weight)
+        self.assertEqual(weights.dtype, config.floatx())
+        self.assertAllClose(weights, expected)
+
+    @pytest.mark.requires_trainable_backend
+    def test_fit_with_class_weight_for_sequences(self):
+        x = np.arange(6.0).reshape(2, 3, 1)
+        y = np.eye(4)[[[0, 1, 2], [3, 2, 0]]]
+
+        def fit(**kwargs):
+            model = models.Sequential(
+                [layers.Dense(4, kernel_initializer="zeros")]
+            )
+            model.compile(
+                optimizer="sgd",
+                loss=losses.CategoricalCrossentropy(from_logits=True),
+            )
+            history = model.fit(x, y, shuffle=False, verbose=0, **kwargs)
+            return history.history["loss"], model.get_weights()
+
+        loss, weights = fit(class_weight={0: 0.25, 2: 3.0})
+        expected_loss, expected_weights = fit(
+            sample_weight=np.array([[0.25, 1.0, 3.0], [1.0, 3.0, 0.25]])
         )
+        self.assertAllClose(loss, expected_loss)
+        for weight, expected in zip(weights, expected_weights):
+            self.assertAllClose(weight, expected)
+
+    def test_class_weight_to_sample_weights_wrapped_output(self):
+        y = np.array([0, 1])
+        for targets in ([y], (y,)):
+            weights = class_weight_to_sample_weights(targets, {0: 0.25, 1: 2.0})
+            self.assertAllClose(weights, [0.25, 2.0])
+
+    @parameterized.parameters("train_on_batch", "py_dataset")
+    @pytest.mark.requires_trainable_backend
+    def test_class_weight_with_wrapped_output(self, route):
+        x = np.array([[1.0], [1.0]], dtype="float32")
+        y = np.array([0, 1], dtype="int32")
+        class_weight = {0: 0.25, 1: 2.0}
+
+        class Dataset(PyDataset):
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, index):
+                return x, (y,)
+
+        model = models.Sequential([layers.Dense(2, kernel_initializer="zeros")])
+        model.compile(
+            optimizer="sgd",
+            loss=losses.SparseCategoricalCrossentropy(from_logits=True),
+        )
+        if route == "train_on_batch":
+            loss = model.train_on_batch(x, [y], class_weight=class_weight)
+        else:
+            history = model.fit(
+                Dataset(), class_weight=class_weight, shuffle=False, verbose=0
+            )
+            loss = history.history["loss"][0]
+        self.assertAllClose(loss, np.log(2) * np.mean([0.25, 2.0]))
+
+    def test_class_weight_to_sample_weights_multiple_outputs(self):
+        y = np.eye(2)[[0, 1, 0]]
+        for targets in ((y, y), [y, y], {"a": y, "b": y}):
+            with self.assertRaisesRegex(ValueError, "single output"):
+                class_weight_to_sample_weights(targets, {0: 0.25})
 
     def test_class_weight_to_sample_weights_invalid_key(self):
         y = np.array([0, 1, 0, 2])

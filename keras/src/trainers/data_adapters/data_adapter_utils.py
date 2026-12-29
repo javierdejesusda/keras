@@ -144,11 +144,23 @@ def class_weight_to_sample_weights(y, class_weight):
             )
     class_weight = cleaned_class_weight
 
+    # Unwrap a single target array, but keep lists of scalar labels intact.
+    if tree.is_nested(y):
+        leaves = tree.flatten(y)
+        if isinstance(y, dict) or (
+            len(leaves) > 1 and any(np.ndim(x) > 0 for x in leaves)
+        ):
+            raise ValueError(
+                "`class_weight` is only supported for Models with a single "
+                "output."
+            )
+        if len(leaves) == 1 and np.ndim(leaves[0]) > 0:
+            y = leaves[0]
+
     # Convert to numpy to ensure consistent handling of operations
     # (e.g., np.round()) across frameworks like TensorFlow, JAX, and PyTorch
 
     y_numpy = ops.convert_to_numpy(y)
-    sample_weight = np.ones(shape=(y_numpy.shape[0],), dtype=config.floatx())
     if len(y_numpy.shape) > 1:
         if y_numpy.shape[-1] != 1:
             y_numpy = np.argmax(y_numpy, axis=-1)
@@ -156,9 +168,11 @@ def class_weight_to_sample_weights(y, class_weight):
             y_numpy = np.squeeze(y_numpy, axis=-1)
     y_numpy = np.round(y_numpy).astype("int32")
 
-    for i in range(y_numpy.shape[0]):
-        sample_weight[i] = class_weight.get(int(y_numpy[i]), 1.0)
-    return sample_weight
+    return np.fromiter(
+        (class_weight.get(int(label), 1.0) for label in y_numpy.flat),
+        dtype=config.floatx(),
+        count=y_numpy.size,
+    ).reshape(y_numpy.shape)
 
 
 def get_keras_tensor_spec(batches):
